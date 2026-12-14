@@ -67,6 +67,147 @@ const activePointers = {};
 const keys = document.querySelectorAll(".key");
 
 const DAILY_TIME_STORAGE_KEY = "webpiano-daily-play-time-v1";
+
+// ====================
+// AWSへの送信設定
+// ====================
+
+// 自分のAPI GatewayのInvoke URLに置き換える
+const PRACTICE_API_URL =
+    "https://41yekn9phf.execute-api.ap-southeast-2.amazonaws.com/practice";
+
+// 端末を識別するID
+const DEVICE_ID_STORAGE_KEY = "webpiano-device-id-v1";
+
+function getOrCreateDeviceID() {
+    let id = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+
+    if (!id) {
+        id = crypto.randomUUID
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+        localStorage.setItem(DEVICE_ID_STORAGE_KEY, id);
+    }
+
+    return id;
+}
+
+const deviceID = getOrCreateDeviceID();
+
+// 未送信の練習時間を保存する場所
+const SYNC_STORAGE_KEY = "webpiano-aws-sync-v1";
+
+function loadSyncState() {
+    try {
+        const saved = JSON.parse(
+            localStorage.getItem(SYNC_STORAGE_KEY) || "{}"
+        );
+
+        return {
+            pendingMilliseconds:
+                saved.pendingMilliseconds || {},
+            queue: Array.isArray(saved.queue) ? saved.queue : []
+        };
+    } catch (error) {
+        console.error("AWS送信データの読み込みに失敗しました", error);
+
+        return {
+            pendingMilliseconds: {},
+            queue: []
+        };
+    }
+}
+
+const syncState = loadSyncState();
+
+function saveSyncState() {
+    try {
+        localStorage.setItem(
+            SYNC_STORAGE_KEY,
+            JSON.stringify(syncState)
+        );
+    } catch (error) {
+        console.error("AWS送信データの保存に失敗しました", error);
+    }
+}
+
+// 送信待ちの時間を合計する
+function getPendingTotalMilliseconds() {
+    return Object.values(syncState.pendingMilliseconds)
+        .reduce((total, value) => total + Number(value || 0), 0);
+}
+
+// 送信待ちの時間をAWSに送れるデータに変換する
+function createPracticeQueue() {
+    for (const date of Object.keys(syncState.pendingMilliseconds)) {
+        const milliseconds =
+            Number(syncState.pendingMilliseconds[date]) || 0;
+
+        const seconds = Math.floor(milliseconds / 1000);
+
+        if (seconds <= 0) continue;
+
+        const randomPart = crypto.randomUUID
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+        syncState.queue.push({
+            deviceID: deviceID,
+            recordID: `${date}#${randomPart}`,
+            date: date,
+            seconds: seconds
+        });
+
+        syncState.pendingMilliseconds[date] =
+            milliseconds - seconds * 1000;
+    }
+
+    saveSyncState();
+}
+
+// AWSへ送信する
+let isSyncing = false;
+
+async function syncPracticeTime(keepalive = false) {
+    if (isSyncing) return;
+
+    isSyncing = true;
+
+    try {
+        createPracticeQueue();
+
+        while (syncState.queue.length > 0) {
+            const item = syncState.queue[0];
+
+            const response = await fetch(PRACTICE_API_URL, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify(item),
+                keepalive: keepalive
+            });
+
+            if (!response.ok) {
+                throw new Error(`APIエラー: ${response.status}`);
+            }
+
+            // 成功したデータだけ送信待ちから削除
+            syncState.queue.shift();
+            saveSyncState();
+
+            // 次の通信は通常の通信にする
+            keepalive = false;
+        }
+    } catch (error) {
+        console.error("AWSへの練習時間送信に失敗しました", error);
+        // 失敗したデータはqueueに残し、次回再送する
+    } finally {
+        isSyncing = false;
+    }
+}
+
 const dailyPlayTimeElement = document.getElementById("daily-play-time");
 
 const dailyPlayTime = (() => {
@@ -149,13 +290,24 @@ function flushPlayingTime(now = Date.now()) {
                 ? savedMilliseconds
                 : 0;
 
-        dailyPlayTime[dateKey] =
-            previousMilliseconds + segmentEnd - cursor;
+        const addedMilliseconds = segmentEnd - cursor;
+
+// 今までどおり、画面表示用の練習時間に加算
+dailyPlayTime[dateKey] =
+    previousMilliseconds + addedMilliseconds;
+
+// AWSへの送信待ち時間にも加算
+const pendingMilliseconds =
+    Number(syncState.pendingMilliseconds[dateKey]) || 0;
+
+syncState.pendingMilliseconds[dateKey] =
+    pendingMilliseconds + addedMilliseconds;
         cursor = segmentEnd;
     }
 
     playingSince = now;
-    saveDailyPlayTime();
+saveDailyPlayTime();
+saveSyncState();
 }
 
 function updatePlayingTimer() {
@@ -163,9 +315,13 @@ function updatePlayingTimer() {
 
     if (isPlaying && playingSince === null) {
         playingSince = Date.now();
+
     } else if (!isPlaying && playingSince !== null) {
         flushPlayingTime();
         playingSince = null;
+
+        // 演奏終了時にAWSへ送信
+        syncPracticeTime();
     }
 
     updateDailyPlayTimeDisplay();
@@ -178,8 +334,26 @@ setInterval(() => {
         flushPlayingTime();
     }
 
+    // 送信待ちが30秒以上あればAWSへ送信
+    if (getPendingTotalMilliseconds() >= 30000) {
+        syncPracticeTime();
+    }
+
     updateDailyPlayTimeDisplay();
 }, 1000);
+
+// ページを閉じる・移動する直前にも送信を試みる
+window.addEventListener("pagehide", () => {
+    if (playingSince !== null) {
+        flushPlayingTime();
+        playingSince = null;
+    }
+
+    syncPracticeTime(true);
+});
+
+// ページ起動時に未送信データを再送
+syncPracticeTime();
 
 // ====================
 // 音を鳴らす
